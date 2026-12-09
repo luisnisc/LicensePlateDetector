@@ -64,7 +64,7 @@ class Config:
     PLATE_MODEL_PATH: str = resolve_model_path(
         os.getenv("PLATE_MODEL_PATH", "license-plate-finetune-v1m.pt")
     )
-    YOLO_IMGSZ: int = int(os.getenv("YOLO_IMGSZ", "1280"))
+    YOLO_IMGSZ: int = int(os.getenv("YOLO_IMGSZ", "960"))
 
     # Límite de VRAM para PaddleOCR por instancia (en MB)
     GPU_MEM_MB: int = int(os.getenv("GPU_MEM_MB", "400"))
@@ -82,8 +82,8 @@ class Config:
     CHAR_VOTE_MIN_AGREEMENT: float = 0.6
     ROI_BOX = parse_roi(os.getenv("ROI_BOX", "none"))
 
-    STABILITY_FRAMES: int = 2
-    STABILITY_MOVEMENT_PX: int = 60
+    STABILITY_FRAMES: int = int(os.getenv("STABILITY_FRAMES", "1"))
+    STABILITY_MOVEMENT_PX: int = int(os.getenv("STABILITY_MOVEMENT_PX", "180"))
 
     RECONNECT_ATTEMPTS: int = 10
     RECONNECT_DELAY: float = 2.0
