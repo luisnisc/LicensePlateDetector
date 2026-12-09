@@ -67,7 +67,7 @@ class Config:
     YOLO_IMGSZ: int = int(os.getenv("YOLO_IMGSZ", "960"))
 
     # Límite de VRAM para PaddleOCR por instancia (en MB)
-    GPU_MEM_MB: int = int(os.getenv("GPU_MEM_MB", "400"))
+    GPU_MEM_MB: int = int(os.getenv("GPU_MEM_MB", "350"))
 
     CONF_PLATE: float = float(os.getenv("CONF_PLATE", "0.25"))
     OCR_MIN_PROB: float = float(os.getenv("OCR_MIN_PROB", "0.70"))
@@ -116,7 +116,7 @@ class PlateTracker:
     evitando que dos matrículas simultáneas (tractora + remolque) se reinicien entre sí.
     """
 
-    def __init__(self, required_frames=2, max_movement_px=60):
+    def __init__(self, required_frames=1, max_movement_px=180):
         self.tracks = []
         self.required_frames = required_frames
         self.max_movement_px = max_movement_px
@@ -591,10 +591,14 @@ class ALPRLogisticsSystem:
             )
 
             now_stream = time.time()
-            if sio.connected and (now_stream - self._last_stream_ts) >= 0.065:
+            if (
+                sio.connected
+                and "/" in sio.namespaces
+                and (now_stream - self._last_stream_ts) >= 0.10
+            ):
                 self._last_stream_ts = now_stream
                 h, w = frame.shape[:2]
-                target_w = 1280
+                target_w = 960
                 if w > target_w:
                     scale = target_w / float(w)
                     stream_frame = cv2.resize(
@@ -604,13 +608,19 @@ class ALPRLogisticsSystem:
                     stream_frame = frame
 
                 ret_enc, encoded_image = cv2.imencode(
-                    ".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80]
+                    ".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75]
                 )
                 if ret_enc:
-                    sio.emit(
-                        "video_frame",
-                        {"cam_id": Config.CAMERA_ID, "image": encoded_image.tobytes()},
-                    )
+                    try:
+                        sio.emit(
+                            "video_frame",
+                            {
+                                "cam_id": Config.CAMERA_ID,
+                                "image": encoded_image.tobytes(),
+                            },
+                        )
+                    except Exception:
+                        pass
 
             cv2.imshow(f"ALPR Registro - {Config.CAMERA_ID}", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):

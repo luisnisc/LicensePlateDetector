@@ -5,8 +5,8 @@ const { createServer } = require('http');
 const { Server } = require('socket.io');
 const swaggerUi = require('swagger-ui-express');
 const swaggerJsdoc = require('swagger-jsdoc');
-const jwt = require('jsonwebtoken')
-const bcrypt = require('bcrypt')
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcrypt');
 const path = require('path');
 
 const dbPath = path.join(__dirname, 'data', 'access_control.sqlite');
@@ -14,7 +14,7 @@ const db = new Database(dbPath);
 
 require('dotenv').config();
 
-const JWT_SECRET = process.env.JWT_SECRET || 'clave-secreta-lpr'
+const JWT_SECRET = process.env.JWT_SECRET || 'clave-secreta-lpr';
 const API_TOKEN = process.env.LPR_API_TOKEN || 'puL04ku10jfrSfVES22gBSYGAxZHsESIizgAqw2oGZQupLys5iWJ71hH27cI3eimeg3VS1vyDf';
 
 const authenticateToken = (req, res, next) => {
@@ -54,10 +54,10 @@ const requireAdmin = (req, res, next) => {
   if (req.user && req.user.role === 'admin') {
     next();
   } else {
-    console.warn(`[SEGURIDAD] Usuario '${req.user.username}' intentó una acción de administrador.`);
+    console.warn(`[SEGURIDAD] Usuario '${req.user?.username}' intentó una acción de administrador.`);
     return res.status(403).json({ error: 'Acceso denegado. Se requieren permisos de administrador.' });
   }
-}
+};
 
 const app = express();
 const server = createServer(app);
@@ -102,14 +102,19 @@ const io = new Server(server, {
     origin: "*",
     methods: ['GET', 'POST'],
     credentials: true
-  }
+  },
+  maxHttpBufferSize: 5e6, // 5 MB para evitar desconexiones con frames JPEG de alta resolución
+  pingTimeout: 20000,     // 20s de margen antes de dar por desconectado un socket bajo carga
+  pingInterval: 10000
 });
 
 io.on('connection', (socket) => {
   console.log(`[SOCKET] Cliente conectado: ${socket.id}`);
   socket.on('video_frame', (data) => {
     if (data && data.cam_id && data.image) {
-      socket.broadcast.emit(`video_frame_${data.cam_id}`, data.image);
+      // .volatile descarta fotogramas atrasados si algún cliente web va lento,
+      // evitando llenar memoria y bloquear el event loop de Node.js
+      socket.broadcast.volatile.emit(`video_frame_${data.cam_id}`, data.image);
     }
   });
 });
@@ -144,11 +149,9 @@ db.exec(`
         camera_id TEXT NOT NULL,
         confidence REAL,
         timestamp TEXT NOT NULL
-  );
+    );
 `);
-db.exec(`
-  
-`);
+
 try {
   db.exec("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'admin'");
 } catch (e) {
@@ -234,12 +237,10 @@ app.post('/api/v1/access', authenticateToken, (req, res) => {
   if (now - lastTime < COOLDOWN_MS) {
     console.log(`[DEBOUNCE GLOBAL] Matrícula ${plate} ignorada en ${camera_id} (Cooldown cruzado activo).`);
     return res.status(429).json({ status: 'IGNORED', message: `Cooldown global activo para esta matrícula a ${timestamp}` });
-
   }
 
   const validRecord = checkPlateStmt.get(plate);
   const status = validRecord ? 'PERMITIDO' : 'DENEGADO';
-
 
   lastAccessLog.set(debounceKey, now);
 
@@ -314,7 +315,6 @@ app.delete('/api/v1/logs', authenticateHybrid, requireAdmin, (req, res) => {
   } catch (error) {
     return res.status(500).json({ error: 'Error interno al borrar logs' });
   }
-
 });
 
 
