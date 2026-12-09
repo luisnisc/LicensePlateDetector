@@ -12,6 +12,7 @@ import threading
 import numpy as np
 import requests
 import socketio
+from pathlib import Path
 from dotenv import load_dotenv
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -20,6 +21,8 @@ from dataclasses import dataclass
 from ultralytics import YOLO
 from paddleocr import PaddleOCR
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+load_dotenv(SCRIPT_DIR / ".env")
 load_dotenv()
 
 
@@ -36,6 +39,14 @@ def parse_source(src_str):
     return src_str
 
 
+def resolve_model_path(model_name):
+    candidate = Path(model_name)
+    if candidate.is_absolute():
+        return str(candidate)
+    local_path = SCRIPT_DIR / candidate
+    return str(local_path) if local_path.exists() else model_name
+
+
 @dataclass
 class Config:
     BACKEND_URL: str = os.getenv(
@@ -50,10 +61,15 @@ class Config:
         )
     )
 
+    PLATE_MODEL_PATH: str = resolve_model_path(
+        os.getenv("PLATE_MODEL_PATH", "license-plate-finetune-v1m.pt")
+    )
+    YOLO_IMGSZ: int = int(os.getenv("YOLO_IMGSZ", "1280"))
+
     # Límite de VRAM para PaddleOCR por instancia (en MB)
     GPU_MEM_MB: int = int(os.getenv("GPU_MEM_MB", "400"))
 
-    CONF_PLATE: float = float(os.getenv("CONF_PLATE", "0.35"))
+    CONF_PLATE: float = float(os.getenv("CONF_PLATE", "0.25"))
     OCR_MIN_PROB: float = float(os.getenv("OCR_MIN_PROB", "0.70"))
 
     BLUR_THRESHOLD: float = 35.0
@@ -267,9 +283,10 @@ class CameraCapture:
 class ALPRLogisticsSystem:
     def __init__(self):
         print(
-            f"[SISTEMA - {Config.CAMERA_ID}] Cargando detector directo de matrículas (VRAM PaddleOCR limitada a {Config.GPU_MEM_MB} MB)..."
+            f"[SISTEMA - {Config.CAMERA_ID}] Cargando modelo {Path(Config.PLATE_MODEL_PATH).name} "
+            f"(imgsz={Config.YOLO_IMGSZ}, VRAM PaddleOCR limitada a {Config.GPU_MEM_MB} MB)..."
         )
-        self.plate_model = YOLO("license_plate_detector.pt")
+        self.plate_model = YOLO(Config.PLATE_MODEL_PATH)
         self.reader = PaddleOCR(
             use_angle_cls=False,
             lang="en",
@@ -298,8 +315,8 @@ class ALPRLogisticsSystem:
         self._warmup()
 
     def _warmup(self):
-        dummy = np.zeros((640, 640, 3), dtype=np.uint8)
-        self.plate_model(dummy, verbose=False)
+        dummy = np.zeros((Config.YOLO_IMGSZ, Config.YOLO_IMGSZ, 3), dtype=np.uint8)
+        self.plate_model(dummy, imgsz=Config.YOLO_IMGSZ, verbose=False)
 
     def is_blur(self, image):
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -315,22 +332,21 @@ class ALPRLogisticsSystem:
             return False
         return True
 
-    def classify_plate_type(self, plate_bgr, clean_text):
-        """
-        Analiza el color de fondo en espacio HSV para diferenciar matrícula
-        roja de remolque frente a matrícula blanca de cabeza tractora.
-        """
+    def _get_red_ratio(self, plate_bgr):
         hsv = cv2.cvtColor(plate_bgr, cv2.COLOR_BGR2HSV)
-        mask_red1 = cv2.inRange(hsv, np.array([0, 85, 60]), np.array([10, 255, 255]))
-        mask_red2 = cv2.inRange(hsv, np.array([170, 85, 60]), np.array([180, 255, 255]))
+        mask_red1 = cv2.inRange(hsv, np.array([0, 75, 50]), np.array([12, 255, 255]))
+        mask_red2 = cv2.inRange(hsv, np.array([168, 75, 50]), np.array([180, 255, 255]))
         total_pixels = float(plate_bgr.shape[0] * plate_bgr.shape[1])
-        red_ratio = (
-            np.count_nonzero(mask_red1 | mask_red2) / total_pixels
-            if total_pixels > 0
-            else 0.0
-        )
+        if total_pixels <= 0:
+            return 0.0
+        return np.count_nonzero(mask_red1 | mask_red2) / total_pixels
 
-        if red_ratio > 0.22 or (clean_text.startswith("R") and len(clean_text) == 8):
+    def classify_plate_type(self, red_ratio, clean_text):
+        """
+        Diferencia matrícula roja de remolque frente a matrícula blanca de cabeza tractora
+        combinando el porcentaje de fondo rojo HSV y el patrón español R0000BBB.
+        """
+        if red_ratio > 0.20 or (clean_text.startswith("R") and len(clean_text) == 8):
             return "REMOLQUE"
         return "TRACTORA"
 
@@ -361,10 +377,18 @@ class ALPRLogisticsSystem:
         except requests.RequestException as e:
             print(f" -> [{Config.CAMERA_ID}] Error enviando lectura {plate_text}: {e}")
 
-    def enhance_image(self, image):
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        resized = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_LANCZOS4)
-        filtered = cv2.bilateralFilter(resized, d=11, sigmaColor=17, sigmaSpace=17)
+    def enhance_image(self, image, is_red=False):
+        if is_red:
+            # Extraer el canal rojo convierte el fondo rojo de la placa en blanco
+            # y conserva los caracteres negros con alto contraste para PaddleOCR
+            _, _, channel = cv2.split(image)
+        else:
+            channel = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+        resized = cv2.resize(
+            channel, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC
+        )
+        filtered = cv2.bilateralFilter(resized, d=9, sigmaColor=15, sigmaSpace=15)
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         return clahe.apply(filtered)
 
@@ -375,9 +399,9 @@ class ALPRLogisticsSystem:
             return
 
         crop_h, crop_w = crop.shape[:2]
-        results_plates = self.plate_model(crop, verbose=False, conf=Config.CONF_PLATE)[
-            0
-        ]
+        results_plates = self.plate_model(
+            crop, imgsz=Config.YOLO_IMGSZ, verbose=False, conf=Config.CONF_PLATE
+        )[0]
 
         for plate_box in results_plates.boxes:
             px1, py1, px2, py2 = map(int, plate_box.xyxy[0])
@@ -413,7 +437,10 @@ class ALPRLogisticsSystem:
             if plate_only_crop.size == 0 or self.is_blur(plate_only_crop):
                 continue
 
-            enhanced_plate = self.enhance_image(plate_only_crop)
+            red_ratio = self._get_red_ratio(plate_only_crop)
+            is_red_plate = red_ratio > 0.20
+
+            enhanced_plate = self.enhance_image(plate_only_crop, is_red=is_red_plate)
             ocr_results = self.reader.ocr(enhanced_plate, cls=False)
 
             if ocr_results and ocr_results[0]:
@@ -425,9 +452,7 @@ class ALPRLogisticsSystem:
                         self.is_plausible_plate(clean_text)
                         and prob >= Config.OCR_MIN_PROB
                     ):
-                        plate_type = self.classify_plate_type(
-                            plate_only_crop, clean_text
-                        )
+                        plate_type = self.classify_plate_type(red_ratio, clean_text)
                         render_data.append(
                             {
                                 "type": "plate_remolque"
