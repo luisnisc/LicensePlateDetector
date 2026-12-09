@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react';
 import axios from 'axios';
 import { io } from 'socket.io-client';
 import { CameraStream } from './CameraStream';
-import Swal from 'sweetalert2';
 
 export function BasculaView({
   socket: externalSocket,
@@ -15,37 +14,6 @@ export function BasculaView({
   const [logs, setLogs] = useState([]);
   const [filterType, setFilterType] = useState('ALL'); // 'ALL' | 'TRACTORA' | 'REMOLQUE'
   const [searchPlate, setSearchPlate] = useState('');
-
-  const copyPlateToClipboard = async (plateText, label) => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(plateText);
-      } else {
-        const textArea = document.createElement('textarea');
-        textArea.value = plateText;
-        textArea.style.position = 'fixed';
-        textArea.style.left = '-9999px';
-        document.body.appendChild(textArea);
-        textArea.focus();
-        textArea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textArea);
-      }
-
-      customSwal.fire({
-        title: 'Matrícula Copiada',
-        text: `La matrícula de ${label} (${plateText}) se ha copiado correctamente.`,
-        toast: true,
-        position: 'top-end',
-        icon: 'info',
-        showConfirmButton: false,
-        timer: 2500,
-        timerProgressBar: true,
-      });
-    } catch (err) {
-      console.error('Error al copiar matrícula:', err);
-    }
-  };
 
   useEffect(() => {
     const fetchInitialLogs = async () => {
@@ -84,6 +52,38 @@ export function BasculaView({
       if (!externalSocket) activeSocket.disconnect();
     };
   }, [externalSocket, API_URL]);
+
+  const copyPlateToClipboard = async (plateText, label) => {
+    if (!plateText) return;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(plateText);
+      } else {
+        const textArea = document.createElement('textarea');
+        textArea.value = plateText;
+        textArea.style.position = 'fixed';
+        textArea.style.left = '-9999px';
+        document.body.appendChild(textArea);
+        textArea.focus();
+        textArea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textArea);
+      }
+
+      customSwal.fire({
+        title: 'Matrícula Copiada',
+        text: `La matrícula ${label ? `de ${label} ` : ''}(${plateText}) se ha copiado correctamente.`,
+        toast: true,
+        position: 'top-end',
+        icon: 'info',
+        showConfirmButton: false,
+        timer: 2200,
+        timerProgressBar: true,
+      });
+    } catch (err) {
+      console.error('Error al copiar matrícula:', err);
+    }
+  };
 
   const handleManualRegister = async () => {
     const { value: formValues } = await customSwal.fire({
@@ -190,8 +190,26 @@ export function BasculaView({
     }
   };
 
-  const latestTractor = logs.find((l) => l.plate_type === 'TRACTORA');
-  const latestTrailer = logs.find((l) => l.plate_type === 'REMOLQUE');
+  // Sincronía temporal de máximo 1 minuto entre tractora y remolque
+  const rawTractor = logs.find((l) => l.plate_type === 'TRACTORA');
+  const rawTrailer = logs.find((l) => l.plate_type === 'REMOLQUE');
+  const ONE_MINUTE_MS = 60 * 1000;
+
+  let latestTractor = rawTractor || null;
+  let latestTrailer = rawTrailer || null;
+
+  if (rawTractor && rawTrailer) {
+    const tractorTs = new Date(rawTractor.timestamp).getTime();
+    const trailerTs = new Date(rawTrailer.timestamp).getTime();
+
+    if (Math.abs(tractorTs - trailerTs) > ONE_MINUTE_MS) {
+      if (tractorTs > trailerTs) {
+        latestTrailer = null;
+      } else {
+        latestTractor = null;
+      }
+    }
+  }
 
   const filteredLogs = logs.filter((item) => {
     if (filterType !== 'ALL' && item.plate_type !== filterType) return false;
@@ -248,7 +266,7 @@ export function BasculaView({
       {/* BLOQUE 1: Últimas matrículas en grande (Tractora + Remolque) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 select-none">
         {/* Tarjeta Tractora (Placa Blanca) */}
-        <div className="hover:border-emerald-400 hover:animate-none  duration-200 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 flex flex-col justify-between shadow-xl">
+        <div className="hover:border-emerald-400 duration-200 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 flex flex-col justify-between shadow-xl">
           <div className="flex justify-between items-center mb-3">
             <span className="text-xs font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
               Cabeza Tractora
@@ -269,9 +287,12 @@ export function BasculaView({
                 <div className="bg-blue-700 text-white px-2.5 flex flex-col justify-end pb-1.5 font-bold text-xs">
                   E
                 </div>
-                <span className="cursor-pointer px-6 py-2 font-mono font-black text-4xl sm:text-5xl tracking-widest text-zinc-950 select-none"
-                  onClick={() => copyPlateToClipboard(latestTractor.plate, 'la tractora')}
-
+                <span
+                  title="Clic para copiar matrícula"
+                  className="cursor-pointer px-6 py-2 font-mono font-black text-4xl sm:text-5xl tracking-widest text-zinc-950 select-none hover:bg-zinc-100 transition-colors"
+                  onClick={() =>
+                    copyPlateToClipboard(latestTractor.plate, 'la tractora')
+                  }
                 >
                   {latestTractor.plate}
                 </span>
@@ -293,7 +314,7 @@ export function BasculaView({
         </div>
 
         {/* Tarjeta Remolque (Placa Roja) */}
-        <div className="hover:border-emerald-400  hover:animate-none duration-200 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 flex flex-col justify-between shadow-xl">
+        <div className="hover:border-emerald-400 duration-200 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-6 flex flex-col justify-between shadow-xl">
           <div className="flex justify-between items-center mb-3">
             <span className="text-xs font-bold uppercase tracking-wider text-red-600 dark:text-red-400">
               Semirremolque (Placa Roja)
@@ -314,8 +335,12 @@ export function BasculaView({
                 <div className="bg-blue-700 text-white px-2.5 flex flex-col justify-end pb-1.5 font-bold text-xs">
                   E
                 </div>
-                <span className="cursor-pointer px-6 py-2 font-mono font-black text-4xl sm:text-5xl tracking-widest text-zinc-950 select-none"
-                  onClick={() => copyPlateToClipboard(latestTrailer.plate, 'el remolque')}
+                <span
+                  title="Clic para copiar matrícula"
+                  className="cursor-pointer px-6 py-2 font-mono font-black text-4xl sm:text-5xl tracking-widest text-zinc-950 select-none hover:bg-red-500 transition-colors"
+                  onClick={() =>
+                    copyPlateToClipboard(latestTrailer.plate, 'el remolque')
+                  }
                 >
                   {latestTrailer.plate}
                 </span>
@@ -340,10 +365,16 @@ export function BasculaView({
       {/* BLOQUE 2: Streaming en vivo de ambas cámaras reutilizando CameraStream */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-xl p-6">
-          <CameraStream titleCam="Cámara Frontal · Tractora" cameraId={tractorCamId} />
+          <CameraStream
+            titleCam="Cámara Frontal · Tractora"
+            cameraId={tractorCamId}
+          />
         </div>
         <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-xl p-6">
-          <CameraStream titleCam="Cámara Trasera · Remolque" cameraId={trailerCamId} />
+          <CameraStream
+            titleCam="Cámara Trasera · Remolque"
+            cameraId={trailerCamId}
+          />
         </div>
       </div>
 
@@ -355,8 +386,8 @@ export function BasculaView({
               type="button"
               onClick={() => setFilterType('ALL')}
               className={`flex-1 sm:flex-none px-3 py-1.5 text-xs font-medium rounded-md transition-all cursor-pointer ${filterType === 'ALL'
-                ? 'bg-white dark:bg-zinc-800 shadow-sm text-zinc-900 dark:text-zinc-100'
-                : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+                  ? 'bg-white dark:bg-zinc-800 shadow-sm text-zinc-900 dark:text-zinc-100'
+                  : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
                 }`}
             >
               Todas
@@ -365,8 +396,8 @@ export function BasculaView({
               type="button"
               onClick={() => setFilterType('TRACTORA')}
               className={`flex-1 sm:flex-none px-3 py-1.5 text-xs font-medium rounded-md transition-all cursor-pointer ${filterType === 'TRACTORA'
-                ? 'bg-white dark:bg-zinc-800 shadow-sm text-zinc-900 dark:text-zinc-100'
-                : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+                  ? 'bg-white dark:bg-zinc-800 shadow-sm text-zinc-900 dark:text-zinc-100'
+                  : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
                 }`}
             >
               Tractoras
@@ -375,8 +406,8 @@ export function BasculaView({
               type="button"
               onClick={() => setFilterType('REMOLQUE')}
               className={`flex-1 sm:flex-none px-3 py-1.5 text-xs font-medium rounded-md transition-all cursor-pointer ${filterType === 'REMOLQUE'
-                ? 'bg-white dark:bg-zinc-800 shadow-sm text-red-600 dark:text-red-400'
-                : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+                  ? 'bg-white dark:bg-zinc-800 shadow-sm text-red-600 dark:text-red-400'
+                  : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
                 }`}
             >
               Remolques
@@ -419,13 +450,17 @@ export function BasculaView({
                   <div className="flex items-center gap-3">
                     <span
                       className={`text-[11px] font-bold px-2.5 py-0.5 rounded-md uppercase tracking-wider ${isTrailer
-                        ? 'bg-red-600 text-white'
-                        : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200'
+                          ? 'bg-red-600 text-white'
+                          : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200'
                         }`}
                     >
                       {item.plate_type}
                     </span>
-                    <span className="font-mono font-bold text-base tracking-widest text-zinc-900 dark:text-white select-all">
+                    <span
+                      title="Clic para copiar matrícula"
+                      onClick={() => copyPlateToClipboard(item.plate)}
+                      className="cursor-pointer font-mono font-bold text-base tracking-widest text-zinc-900 dark:text-white hover:underline"
+                    >
                       {item.plate}
                     </span>
                   </div>
@@ -445,6 +480,6 @@ export function BasculaView({
           </ul>
         )}
       </div>
-    </div >
+    </div>
   );
 }
