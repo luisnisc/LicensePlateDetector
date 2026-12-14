@@ -346,7 +346,11 @@ class ALPRLogisticsSystem:
             return "TRACTORA"
 
         red_ratio, white_ratio = self._get_plate_color_ratios(plate_bgr)
-        if red_ratio > 0.16 and red_ratio > (white_ratio * 0.85):
+        if (
+            red_ratio > 0.16
+            and red_ratio > (white_ratio * 0.85)
+            and len(clean_text) > 7
+        ):
             return "REMOLQUE"
 
         return "TRACTORA"
