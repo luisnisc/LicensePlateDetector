@@ -66,20 +66,19 @@ class Config:
     )
     YOLO_IMGSZ: int = int(os.getenv("YOLO_IMGSZ", "960"))
 
-    # Límite de VRAM para PaddleOCR por instancia (en MB)
     GPU_MEM_MB: int = int(os.getenv("GPU_MEM_MB", "350"))
 
     CONF_PLATE: float = float(os.getenv("CONF_PLATE", "0.25"))
-    OCR_MIN_PROB: float = float(os.getenv("OCR_MIN_PROB", "0.70"))
+    OCR_MIN_PROB: float = float(os.getenv("OCR_MIN_PROB", "0.76"))
 
     BLUR_THRESHOLD: float = 35.0
     MIN_PLATE_WIDTH: int = 20
 
     REQUIRED_MATCHES: int = 2
-    MAX_ATTEMPTS: int = 4
+    MAX_ATTEMPTS: int = 5
     PLATE_COOLDOWN_SECONDS: float = 45.0
+    LANE_TYPE_COOLDOWN_SECONDS: float = 15.0
 
-    CHAR_VOTE_MIN_AGREEMENT: float = 0.6
     ROI_BOX = parse_roi(os.getenv("ROI_BOX", "none"))
 
     STABILITY_FRAMES: int = int(os.getenv("STABILITY_FRAMES", "1"))
@@ -111,11 +110,6 @@ def disconnect():
 
 
 class PlateTracker:
-    """
-    Rastrea la estabilidad espacial de cada matrícula detectada de forma independiente,
-    evitando que dos matrículas simultáneas (tractora + remolque) se reinicien entre sí.
-    """
-
     def __init__(self, required_frames=1, max_movement_px=180):
         self.tracks = []
         self.required_frames = required_frames
@@ -142,16 +136,21 @@ class PlateTracker:
 
 
 class MultiPlateValidator:
-    """
-    Valida y mantiene un cooldown independiente por cada matrícula detectada.
-    Permite leer simultáneamente cabeza tractora (blanca) y remolque (roja)
-    sin que una bloquee a la otra.
-    """
-
     def __init__(self):
         self.buffers = {}
         self.sent_timestamps = {}
+        self.last_sent_by_type = {}
         self.mutex = threading.Lock()
+
+    @staticmethod
+    def _is_near_duplicate(p1, p2):
+        if abs(len(p1) - len(p2)) > 1:
+            return False
+        if len(p1) == len(p2):
+            diffs = sum(a != b for a, b in zip(p1, p2))
+            return diffs <= 1
+        shorter, longer = (p1, p2) if len(p1) < len(p2) else (p2, p1)
+        return shorter in longer
 
     def add_read(self, plate_text, confidence, plate_type):
         with self.mutex:
@@ -165,7 +164,17 @@ class MultiPlateValidator:
             for p in expired:
                 del self.sent_timestamps[p]
 
-            if plate_text in self.sent_timestamps:
+            for recent_plate in self.sent_timestamps:
+                if plate_text == recent_plate or self._is_near_duplicate(
+                    plate_text, recent_plate
+                ):
+                    return None
+
+            last_type_info = self.last_sent_by_type.get(plate_type)
+            if (
+                last_type_info
+                and (now - last_type_info[1]) < Config.LANE_TYPE_COOLDOWN_SECONDS
+            ):
                 return None
 
             bucket_key = len(plate_text)
@@ -176,44 +185,19 @@ class MultiPlateValidator:
             counts = Counter(raw_texts)
             most_common_text, freq = counts.most_common(1)[0]
 
-            candidate = None
             if freq >= Config.REQUIRED_MATCHES:
-                candidate = most_common_text
-            elif len(buf) >= Config.MAX_ATTEMPTS:
-                candidate = self._character_vote(buf)
-
-            if candidate:
-                if candidate in self.sent_timestamps:
-                    self.buffers[bucket_key].clear()
-                    return None
-
-                types = [r[2] for r in buf if r[0] == candidate] or [plate_type]
+                types = [r[2] for r in buf if r[0] == most_common_text] or [plate_type]
                 final_type = Counter(types).most_common(1)[0][0]
 
-                self.sent_timestamps[candidate] = now
-                self.buffers[bucket_key].clear()
-                return candidate, final_type
+                self.sent_timestamps[most_common_text] = now
+                self.last_sent_by_type[final_type] = (most_common_text, now)
+                self.buffers.clear()
+                return most_common_text, final_type
 
             if len(buf) >= Config.MAX_ATTEMPTS:
                 buf.pop(0)
 
             return None
-
-    def _character_vote(self, candidates):
-        length = len(candidates[0][0])
-        reconstructed = []
-        for i in range(length):
-            weighted_votes = {}
-            for text, conf, _ in candidates:
-                ch = text[i]
-                weighted_votes[ch] = weighted_votes.get(ch, 0.0) + conf
-            best_char = max(weighted_votes, key=weighted_votes.get)
-            if (
-                weighted_votes[best_char] / sum(weighted_votes.values())
-            ) < Config.CHAR_VOTE_MIN_AGREEMENT:
-                return None
-            reconstructed.append(best_char)
-        return "".join(reconstructed)
 
     def get_recent_plates(self):
         with self.mutex:
@@ -324,30 +308,47 @@ class ALPRLogisticsSystem:
         return variance < Config.BLUR_THRESHOLD
 
     def is_plausible_plate(self, text):
-        if not (4 <= len(text) <= 10):
+        if not (5 <= len(text) <= 9):
             return False
-        if len(set(text)) == 1:
+        num_digits = sum(c.isdigit() for c in text)
+        num_letters = sum(c.isalpha() for c in text)
+        if num_digits < 2 or num_letters < 2:
             return False
-        if text.isalpha() or text.isdigit():
+        if re.search(r"(.)\1{4,}", text):
             return False
         return True
 
-    def _get_red_ratio(self, plate_bgr):
-        hsv = cv2.cvtColor(plate_bgr, cv2.COLOR_BGR2HSV)
-        mask_red1 = cv2.inRange(hsv, np.array([0, 75, 50]), np.array([12, 255, 255]))
-        mask_red2 = cv2.inRange(hsv, np.array([168, 75, 50]), np.array([180, 255, 255]))
-        total_pixels = float(plate_bgr.shape[0] * plate_bgr.shape[1])
-        if total_pixels <= 0:
-            return 0.0
-        return np.count_nonzero(mask_red1 | mask_red2) / total_pixels
+    def _get_plate_color_ratios(self, plate_bgr):
+        h, w = plate_bgr.shape[:2]
+        if h < 10 or w < 24:
+            return 0.0, 0.0
 
-    def classify_plate_type(self, red_ratio, clean_text):
-        """
-        Diferencia matrícula roja de remolque frente a matrícula blanca de cabeza tractora
-        combinando el porcentaje de fondo rojo HSV y el patrón español R0000BBB.
-        """
-        if red_ratio > 0.20 or (clean_text.startswith("R") and len(clean_text) == 8):
+        pad_y = int(h * 0.10)
+        pad_x = int(w * 0.10)
+        inner = plate_bgr[pad_y : h - pad_y, pad_x : w - pad_x]
+        if inner.size == 0:
+            return 0.0, 0.0
+
+        hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+        total_pixels = float(inner.shape[0] * inner.shape[1])
+
+        mask_red1 = cv2.inRange(hsv, np.array([0, 65, 45]), np.array([12, 255, 255]))
+        mask_red2 = cv2.inRange(hsv, np.array([168, 65, 45]), np.array([180, 255, 255]))
+        red_ratio = np.count_nonzero(mask_red1 | mask_red2) / total_pixels
+
+        mask_white = cv2.inRange(hsv, np.array([0, 0, 125]), np.array([180, 55, 255]))
+        white_ratio = np.count_nonzero(mask_white) / total_pixels
+
+        return red_ratio, white_ratio
+
+    def classify_plate_type(self, plate_bgr, clean_text):
+        if not clean_text.startswith(("R", "T")):
+            return "TRACTORA"
+
+        red_ratio, white_ratio = self._get_plate_color_ratios(plate_bgr)
+        if red_ratio > 0.16 and red_ratio > (white_ratio * 0.85):
             return "REMOLQUE"
+
         return "TRACTORA"
 
     def send_to_backend(self, plate_text, plate_type, confidence):
@@ -379,8 +380,6 @@ class ALPRLogisticsSystem:
 
     def enhance_image(self, image, is_red=False):
         if is_red:
-            # Extraer el canal rojo convierte el fondo rojo de la placa en blanco
-            # y conserva los caracteres negros con alto contraste para PaddleOCR
             _, _, channel = cv2.split(image)
         else:
             channel = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -437,10 +436,10 @@ class ALPRLogisticsSystem:
             if plate_only_crop.size == 0 or self.is_blur(plate_only_crop):
                 continue
 
-            red_ratio = self._get_red_ratio(plate_only_crop)
-            is_red_plate = red_ratio > 0.20
+            red_ratio, white_ratio = self._get_plate_color_ratios(plate_only_crop)
+            use_red_channel = red_ratio > 0.15 and red_ratio > (white_ratio * 0.8)
 
-            enhanced_plate = self.enhance_image(plate_only_crop, is_red=is_red_plate)
+            enhanced_plate = self.enhance_image(plate_only_crop, is_red=use_red_channel)
             ocr_results = self.reader.ocr(enhanced_plate, cls=False)
 
             if ocr_results and ocr_results[0]:
@@ -452,7 +451,9 @@ class ALPRLogisticsSystem:
                         self.is_plausible_plate(clean_text)
                         and prob >= Config.OCR_MIN_PROB
                     ):
-                        plate_type = self.classify_plate_type(red_ratio, clean_text)
+                        plate_type = self.classify_plate_type(
+                            plate_only_crop, clean_text
+                        )
                         render_data.append(
                             {
                                 "type": "plate_remolque"
